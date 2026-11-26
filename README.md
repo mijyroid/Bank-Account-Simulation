@@ -1,96 +1,112 @@
-# Bank Account Management Program
+# Bank Account Management System
 
-A simple command-line C++ program for managing bank accounts. It supports creating accounts, making deposits and withdrawals, displaying account details, and adding/removing account co-owners.
+A C++20 banking system with multi-owner accounts, exact money arithmetic, and strict input validation, built around a reusable core library with a full unit and end-to-end test suite.
 
-## Files
+The project started as a single-file class assignment and is being rebuilt step by step into a small core-banking ledger with a REST API and web dashboard (see [Roadmap](#roadmap)).
 
-| File | Description |
+## Features
+
+- Open accounts with up to 10 joint owners (no limit on the number of accounts)
+- Deposits and withdrawals with overdraft and balance-limit protection
+- Add owners and remove them from a numbered list; an account always keeps at least one owner
+- Close accounts. Closing is refused while money remains, so funds can never silently disappear
+- Account numbers start at 1000 and are never reused
+- Input validation on every field: real calendar dates (leap years included), no future birth dates, no negative or sub-cent amounts. Bad input re-prompts that field instead of crashing or quitting
+
+## Architecture
+
+```
+┌──────────────────────┐     ┌───────────────────────┐
+│  app/  (bank_cli)    │     │  REST API (planned)   │
+│  Cli: menu + input   │     │  HTTP + JSON          │
+└──────────┬───────────┘     └───────────┬───────────┘
+           │   both front ends call the same core   │
+           ▼                                         ▼
+┌─────────────────────────────────────────────────────┐
+│  include/bank, src/  (bank_core): no I/O at all     │
+│  Bank ─ owns ─► Account ─ has ─► Person, Date       │
+│  Money (integer cents) · Status / Result<T>         │
+└─────────────────────────────────────────────────────┘
+```
+
+| Path | Purpose |
 |---|---|
-| `main.cpp` | Program entry point; runs the menu loop and handles user input |
-| `Account.h` | Declares the `Account` class and the `Date` / `Person` structs |
-| `Account.cpp` | Implements the `Account` class methods |
+| `include/bank/Money.h` | Exact currency type stored as `int64_t` cents; parsing and `$1,234.56` formatting |
+| `include/bank/Person.h` | `Date` (validated with `std::chrono`) and `Person`, plus field validators |
+| `include/bank/Status.h` | `enum class Status` for every outcome, and a small `Result<T>` |
+| `include/bank/Account.h` | One account; enforces its invariants |
+| `include/bank/Bank.h` | All accounts; the single entry point front ends use |
+| `app/Cli.{h,cpp}` | Interactive menu that reads from any `std::istream`, so it can be tested |
+| `tests/` | GoogleTest suite: unit tests for the core plus scripted end-to-end CLI sessions |
 
-## Requirements
+## Building and running
 
-- A C++ compiler that supports C++11 or later (e.g. `g++`, `clang++`)
-
-## Building
-
-From the directory containing all three files, compile with:
-
-```bash
-g++ -o bank_program main.cpp Account.cpp
-```
-
-This produces an executable named `bank_program` (use `bank_program.exe` on Windows).
-
-## Running
+Requires CMake 3.20+ and a C++20 compiler (GCC 11+, Clang 14+, MSVC 2022, or Apple Clang 15+). GoogleTest is downloaded automatically the first time you configure.
 
 ```bash
-./bank_program
+cmake -S . -B build
+cmake --build build
+./build/bank                     # Windows: build\Debug\bank.exe
 ```
 
-You'll be shown a menu of options:
+Run the tests:
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+Run the tests under AddressSanitizer and UndefinedBehaviorSanitizer (GCC or Clang):
+
+```bash
+cmake -S . -B build-asan -DBANK_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-asan && ctest --test-dir build-asan
+```
+
+## Example session
 
 ```
 Menu
 ----
 1->Create account 2->Deposit   3->Withdraw     4->Display
 5->Delete owner   6->Add owner 7->Delete accnt 8->Quit
+Choice: 1
+Enter number of owners: 1
+Owner 1 name: Joyce Smith
+Owner 1 date of birth (MM/DD/YYYY): 02/30/2001
+Please enter a real date as MM/DD/YYYY, e.g. 04/15/2001.
+Owner 1 date of birth (MM/DD/YYYY): 04/15/2001
+Owner 1 address: 123 Main St, Dallas TX
+Enter opening deposit (0 or more): 250
+Account #1000 created with a balance of $250.00
+
+Choice: 3
+Enter account number: 1000
+Enter amount: 300
+Insufficient funds
+Available balance is $250.00
 ```
 
-Enter the number corresponding to the action you want, then follow the prompts.
+## Design decisions
 
-### 1. Create account
+**Money is stored as integer cents, not `double`.** Binary floating point can't represent most decimal fractions exactly. In the original version, depositing $0.10 and $0.20 and then withdrawing $0.30 left a hidden balance of 0.00000000000000006 that displayed as "$0.00". `Money` wraps an `int64_t` count of cents and parses user input digit by digit, so floating point is never involved. Balances are capped at $1 trillion, which makes overflow impossible.
 
-- Enter the number of owners and the initial deposit amount.
-- For each owner, enter their **name**, **date of birth** (month, day, year — space separated), and **address**.
-- The program assigns a unique account number automatically, starting at **1000** and incrementing with each new account.
-- Up to **4 accounts** can exist at once. If the limit is reached, you'll see a message and no account will be created.
+**Rule of Zero instead of manual memory management.** The original `Account` owned a raw `Person*` array but had no copy constructor or copy assignment, so copying an account caused a double `delete[]`. Owners now live in a `std::vector`, so copying, moving and destruction are correct automatically. A regression test checks this under AddressSanitizer.
 
-### 2. Deposit
+**Errors are values (`Status`, `Result<T>`), not magic numbers.** The old functions returned `0`/`1`/`2`, and the meaning changed from function to function. Every outcome is now a named `enum class` value with one human-readable description, and results are `[[nodiscard]]` so the compiler flags any ignored error.
 
-- Enter the account number to deposit into.
-- Enter the amount. Must be greater than 0.
-- On success, the new balance is displayed.
+**Business rules live only in the core.** The CLI never changes an account directly; it calls `Bank`, which validates everything. That means the upcoming REST API gets exactly the same rules for free and can't bypass them.
 
-### 3. Withdraw
+**Line-based input.** The original mixed `cin >> x` with `getline`. One stray token, such as a two-word name in "Add owner", left `cin` in a failed state and the menu looped forever. The CLI now reads whole lines and parses them explicitly, re-prompts on bad input, handles Windows `\r\n` line endings, and exits cleanly at end of input.
 
-- Enter the account number to withdraw from.
-- Enter the amount. Must be greater than 0 and no more than the current balance.
-- On success, the new balance is displayed; otherwise an error message explains why the withdrawal failed (insufficient balance or invalid amount).
+## Testing
 
-### 4. Display
+47 tests in 5 suites, all passing with zero compiler warnings (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`) on GCC and Clang, and clean under ASan + UBSan. Each bug found in the original program has a named `CliRegression` or regression test that reproduces it.
 
-- Lists every active account, showing:
-  - Account number
-  - Each owner's name, date of birth, and address
-  - Current balance
+## Roadmap
 
-### 5. Delete owner
-
-- Enter the account number.
-- Enter the owner's name, date of birth, and address (must match exactly).
-- An account must always have at least one owner — you cannot delete the last remaining owner.
-
-### 6. Add owner
-
-- Enter the account number.
-- Enter the new owner's name, date of birth, and address.
-- The owner is appended to the account's list of owners.
-
-### 7. Delete account
-
-- Enter the account number to remove.
-- The account and its allocated memory are freed, and remaining accounts shift down to fill the empty slot.
-
-### 8. Quit
-
-- Frees all remaining allocated memory and exits the program.
-
-## Notes
-
-- Account numbers start at 1000 and increase by 1 for each account created during the program's run (numbers are not reused after deletion).
-- The program supports a maximum of 4 open accounts at any given time.
-- Date of birth is entered as three separate values: month, then day, then year (e.g. `4 15 2001` for April 15, 2001).
-- Owner name/address matching for deletion is case-sensitive and must match exactly what was originally entered.
+- [x] **Step 1: Foundation.** Modern C++20 rewrite, exact money, input validation, CMake, test suite
+- [ ] **Step 2: Ledger and persistence.** Transfers, append-only double-entry transaction history, SQLite storage with atomic transactions
+- [ ] **Step 3: Security and audit.** Tamper-evident SHA-256 hash-chained audit log, hashed PINs and role-based access, pluggable fraud-detection rules
+- [ ] **Step 4: Concurrency.** Thread-safe transfers with deadlock-free lock ordering, plus a stress test proving money is conserved
+- [ ] **Step 5: CI.** GitHub Actions running the tests under sanitizers on every push
+- [ ] **Step 6: REST API and dashboard.** HTTP/JSON API over the same core, with a web dashboard
